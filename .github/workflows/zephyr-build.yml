@@ -1,0 +1,45 @@
+# Builds and runs the Zephyr hello_world sample on native_sim (64-bit).
+# Requires no Zephyr SDK: native_sim uses the host toolchain on Linux runners.
+name: zephyr-build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'hammer/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  ZEPHYR_TOOLCHAIN_VARIANT: host
+
+jobs:
+  build-and-run-hello:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gperf device-tree-compiler ninja-build
+
+      - name: Install Python tooling
+        run: |
+          python3 -m pip install --user -q west 'cmake==3.31.10'
+          python3 -m pip install --user -q -r scripts/requirements-base.txt
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Initialize west workspace
+        run: west init -l .
+
+      - name: Build hello_world (native_sim 64-bit)
+        run: west build -b native_sim/native/64 samples/hello_world
+
+      - name: Run hello_world
+        run: |
+          ./build/zephyr/zephyr.exe | tee hello.log
+          grep -q "Hello World" hello.log
