@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# zephyr-ctl - single command surface for the local Zephyr RTOS workspace.
+#
+# Layout: this script lives in the west workspace root; the zephyr clone is
+# ./zephyr and the Linux build environment runs in a Docker container
+# (native_sim is Linux-only; macOS hosts build/run it in the container).
+set -euo pipefail
+
+WORKSPACE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONTAINER="${ZEPHYR_CONTAINER:-zephyr-linux}"
+IMAGE_TAG="${ZEPHYR_IMAGE:-zephyr-base:local}"
+DEFAULT_BOARD="native_sim/native/64"
+VENV="$WORKSPACE/.venv"
+RUN_TIMEOUT="${RUN_TIMEOUT:-10}"
+
+usage() {
+    cat <<'EOF'
+zephyr-ctl - Zephyr RTOS workspace control
+
+Usage: ./zephyr-ctl <command> [args]
+
+Commands:
+  setup                 Create/refresh host venv, container image and container
+  health                Check toolchain, container, and workspace state
+  build [app] [board]   Build app in the Linux container
+                        (default: hello_world, native_sim/native/64)
+  run   [app] [board]   Build and run app in the container
+                        (native_sim targets; RUN_TIMEOUT seconds, default 10)
+  test  [suite]         Run a Twister suite
+                        (default: tests/kernel/sched/schedule_api)
+  update                Fast-forward the local zephyr clone from upstream
+  clean                 Remove build directories and Twister output
+  report                Print workspace and repository analysis summary
+
+Examples:
+  ./zephyr-ctl run synchronization
+  ./zephyr-ctl build zephyr/samples/subsys/shell/shell_module
+  ./zephyr-ctl test tests/kernel/common
+
+Env overrides: ZEPHYR_CONTAINER, ZEPHYR_IMAGE, RUN_TIMEOUT
+EOF
+}
+
+die() { echo "zephyr-ctl: $*" >&2; exit 1; }
+
+need_docker() {
+    command -v docker >/dev/null 2>&1 || die "docker CLI not found"
+    docker info >/dev/null 2>&1 || die "Docker daemon is not running (start Docker Desktop)"
+}
+
+container_up() {
+    docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$CONTAINER"
+}
+
+ensure_container() {
+    need_docker
+    if ! container_up; then
+        if ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+            echo "Building image $IMAGE_TAG from tools/docker/Dockerfile ..."
+            docker build -t "$IMAGE_TAG" "$WORKSPACE/tools/docker"
+        fi
+        if docker container inspect "$CONTAINER" >/dev/null 2>&1; then
+            docker rm -f "$CONTAINER" >/dev/null
+        fi
+        docker run -d --name "$CONTAINER" -v "$WORKSPACE:/work" -w /work \
+            "$IMAGE_TAG" sleep infinity >/dev/null
+    fi
+}
+
+# Run a command inside the container with the verified environment.
+dex() {
+    docker exec "$CONTAINER" bash -lc \
+        "export PATH=/opt/venv/bin:\$PATH; export ZEPHYR_TOOLCHAIN_VARIANT=host; $1"
+}
+
+resolve_app() {
+    local a="${1:-}"
+    if [ -z "$a" ]; then echo "zephyr/samples/hello_world"; return; fi
+    if [ -d "$WORKSPACE/zephyr/samples/$a" ]; then echo "zephyr/samples/$a"; return; fi
+    if [ -d "$WORKSPACE/zephyr/$a" ]; then echo "zephyr/$a"; return; fi
+    echo "$a"
+}
+
+cmd_setup() {
+    if [ ! -x "$VENV/bin/python" ]; then
+        python3 -m venv "$VENV"
+    fi
+    "$VENV/bin/pip" install -q --upgrade pip
+    "$VENV/bin/pip" install -q west 'cmake==3.31.10' ninja
+    "$VENV/bin/pip" install -q -r "$WORKSPACE/zephyr/scripts/requirements-base.txt"
+    ensure_container
+    dex "pip install -q -r zephyr/scripts/requirements-base.txt -r zephyr/scripts/requirements-build-test.txt -r zephyr/scripts/requirements-run-test.txt"
+    echo "setup complete: host venv + container $CONTAINER ready"
+}
+
+cmd_health() {
+    local rc=0
+    echo "== zephyr-ctl health =="
+    if command -v docker >/dev/null 2>&1; then
+        echo "  [ok]   docker CLI"
+    else
+        echo "  [fail] docker CLI"; rc=1
+    fi
+    if docker info >/dev/null 2>&1; then
+        echo "  [ok]   docker daemon"
+    else
+        echo "  [fail] docker daemon"; rc=1
+    fi
+    if container_up; then
+        echo "  [ok]   container: $CONTAINER"
+        if dex "west --version" >/dev/null 2>&1; then echo "  [ok]   container west"; else echo "  [fail] container west"; rc=1; fi
+        if dex "cmake --version" >/dev/null 2>&1; then echo "  [ok]   container cmake"; else echo "  [fail] container cmake"; rc=1; fi
+    else
+        echo "  [warn] container not running (./zephyr-ctl setup)"
+    fi
+    if [ -d "$WORKSPACE/zephyr/.git" ]; then
+        echo "  [ok]   zephyr clone: $(git -C "$WORKSPACE/zephyr" log -1 --format='%h %cs' 2>/dev/null)"
+    else
+        echo "  [fail] zephyr clone missing"; rc=1
+    fi
+    if [ -x "$VENV/bin/west" ]; then echo "  [ok]   host venv (west $(  "$VENV/bin/west" --version 2>/dev/null | awk '{print $3}'))"; else echo "  [warn] host venv missing (metadata tooling only)"; fi
+    return "$rc"
+}
+
+cmd_build() {
+    local app board name
+    app="$(resolve_app "${1:-}")"
+    board="${2:-$DEFAULT_BOARD}"
+    name="$(basename "$app")"
+    ensure_container
+    dex "west build -p always -b $board -d build-$name $app"
+}
+
+cmd_run() {
+    local app board name rc
+    app="$(resolve_app "${1:-}")"
+    board="${2:-$DEFAULT_BOARD}"
+    name="$(basename "$app")"
+    ensure_container
+    dex "west build -p always -b $board -d build-$name $app" >/dev/null
+    set +e
+    dex "timeout ${RUN_TIMEOUT}s stdbuf -oL ./build-$name/zephyr/zephyr.exe"
+    rc=$?
+    set -e
+    if [ "$rc" -eq 124 ]; then
+        echo "(stopped after ${RUN_TIMEOUT}s - expected for apps that run forever)"
+        return 0
+    fi
+    return "$rc"
+}
+
+resolve_suite() {
+    local s="${1:-}"
+    if [ -z "$s" ]; then echo "zephyr/tests/kernel/sched/schedule_api"; return; fi
+    if [ -d "$WORKSPACE/zephyr/$s" ]; then echo "zephyr/$s"; return; fi
+    if [ -d "$WORKSPACE/$s" ]; then echo "$s"; return; fi
+    echo "$s"
+}
+
+cmd_test() {
+    local suite
+    suite="$(resolve_suite "${1:-}")"
+    ensure_container
+    dex "./zephyr/scripts/twister -p $DEFAULT_BOARD -T $suite --inline-logs -O twister-out > /tmp/twister.log 2>&1; rc=\$?; tail -20 /tmp/twister.log; exit \$rc"
+}
+
+cmd_update() {
+    git -C "$WORKSPACE/zephyr" pull --ff-only
+    echo "zephyr clone updated; run 'west update' inside the workspace for full module refresh (large download)"
+}
+
+cmd_clean() {
+    rm -rf "$WORKSPACE"/build-* "$WORKSPACE"/twister-out "$WORKSPACE"/*.log
+    echo "build directories and twister output removed"
+}
+
+cmd_report() {
+    echo "Zephyr workspace report - $(date +%F)"
+    echo "workspace: $WORKSPACE"
+    if [ -d "$WORKSPACE/zephyr/.git" ]; then
+        git -C "$WORKSPACE/zephyr" log -1 --format='HEAD: %h %cs %s'
+        echo "checkout size: $(du -sh "$WORKSPACE/zephyr" | awk '{print $1}')"
+        echo "boards:        $(find "$WORKSPACE/zephyr/boards" -name board.yml 2>/dev/null | wc -l | tr -d ' ')"
+        echo "samples:       $(ls -d "$WORKSPACE"/zephyr/samples/*/ 2>/dev/null | wc -l | tr -d ' ')"
+        echo "tests:         $(ls -d "$WORKSPACE"/zephyr/tests/*/ 2>/dev/null | wc -l | tr -d ' ')"
+        echo "driver dirs:   $(ls -d "$WORKSPACE"/zephyr/drivers/*/ 2>/dev/null | wc -l | tr -d ' ')"
+        echo "architectures: $(ls -d "$WORKSPACE"/zephyr/arch/*/ 2>/dev/null | wc -l | tr -d ' ')"
+    fi
+}
+
+main() {
+    local cmd="${1:-help}"
+    shift || true
+    case "$cmd" in
+        setup)  cmd_setup "$@" ;;
+        health) cmd_health "$@" ;;
+        build)  cmd_build "$@" ;;
+        run)    cmd_run "$@" ;;
+        test)   cmd_test "$@" ;;
+        update) cmd_update "$@" ;;
+        clean)  cmd_clean "$@" ;;
+        report) cmd_report "$@" ;;
+        help|-h|--help) usage ;;
+        *) usage; exit 1 ;;
+    esac
+}
+
+main "$@"
